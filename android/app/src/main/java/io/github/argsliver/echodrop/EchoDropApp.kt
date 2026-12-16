@@ -5,6 +5,8 @@ import android.content.Context
 import android.util.Log
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import io.github.argsliver.echodrop.core.EchoSyncService
+import io.github.argsliver.echodrop.core.SyncCoordinator
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,6 +25,8 @@ class EchoDropApp : Application() {
 
     private val initDone = CompletableDeferred<Unit>()
 
+    val coordinator: SyncCoordinator by lazy { SyncCoordinator(this) }
+
     @Volatile
     var ytdlpReady: Boolean = false
         private set
@@ -37,6 +41,7 @@ class EchoDropApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        EchoSyncService.ensureChannels(this)
         val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             runCatching {

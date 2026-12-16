@@ -1,7 +1,9 @@
 package io.github.argsliver.echodrop
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
@@ -10,6 +12,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -66,10 +69,27 @@ class MainActivity : ComponentActivity() {
 fun EchoDropScreen(vm: EchoDropViewModel) {
     val state by vm.state.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
-    val activity = LocalContext.current as? Activity
+    val context = LocalContext.current
+    val activity = context as? Activity
 
-    DisposableEffect(state.busy) {
-        if (state.busy) {
+    val notifPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { /* Service & notifications run cleanly whether granted or denied */ }
+
+    val requestNotifPermissionIfNeeded: (Boolean) -> Unit = { force ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            (force || state.settings.backgroundSyncEnabled) &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    val ensureNotificationPermission: () -> Unit = { requestNotifPermissionIfNeeded(false) }
+
+    // Only keep screen awake if background mode is OFF; when ON, let user lock screen to save battery
+    val keepScreenAwake = state.busy && !state.settings.backgroundSyncEnabled
+    DisposableEffect(keepScreenAwake) {
+        if (keepScreenAwake) {
             activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } else {
             activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -84,6 +104,7 @@ fun EchoDropScreen(vm: EchoDropViewModel) {
     }
     val localFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) {
+            ensureNotificationPermission()
             selectedTab = 0
             vm.sanitizeLocalFolder(uri)
         }
@@ -128,6 +149,7 @@ fun EchoDropScreen(vm: EchoDropViewModel) {
                 vm = vm,
                 modifier = Modifier.padding(padding),
                 onPickExportFolder = { exportPicker.launch(null) },
+                onEnsureNotifPermission = ensureNotificationPermission,
             )
             1 -> LocalTab(
                 busy = state.busy,
@@ -140,6 +162,7 @@ fun EchoDropScreen(vm: EchoDropViewModel) {
                 vm = vm,
                 modifier = Modifier.padding(padding),
                 onPickExportFolder = { exportPicker.launch(null) },
+                onEnsureNotifPermission = { requestNotifPermissionIfNeeded(true) },
             )
         }
     }
@@ -150,6 +173,7 @@ private fun GrabTab(
     vm: EchoDropViewModel,
     modifier: Modifier,
     onPickExportFolder: () -> Unit,
+    onEnsureNotifPermission: () -> Unit,
 ) {
     val state by vm.state.collectAsState()
     Column(
@@ -187,7 +211,10 @@ private fun GrabTab(
                 Text("Search")
             }
             Button(
-                onClick = { vm.search(autoGrabFirst = true) },
+                onClick = {
+                    onEnsureNotifPermission()
+                    vm.search(autoGrabFirst = true)
+                },
                 enabled = !state.busy && state.query.isNotBlank(),
                 modifier = Modifier.weight(1.4f),
             ) {
@@ -234,7 +261,10 @@ private fun GrabTab(
                     ElevatedCard(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(enabled = !state.busy) { vm.grabCandidate(cand) },
+                            .clickable(enabled = !state.busy) {
+                                onEnsureNotifPermission()
+                                vm.grabCandidate(cand)
+                            },
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             Text(cand.title, fontWeight = FontWeight.SemiBold)
@@ -305,6 +335,7 @@ private fun SettingsTab(
     vm: EchoDropViewModel,
     modifier: Modifier,
     onPickExportFolder: () -> Unit,
+    onEnsureNotifPermission: () -> Unit,
 ) {
     val state by vm.state.collectAsState()
     val s = state.settings
@@ -319,6 +350,26 @@ private fun SettingsTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        Text("Background Sync & Notifications", style = MaterialTheme.typography.titleMedium)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Text("Run Active Jobs in Background")
+                Text(
+                    "Keep downloading/syncing after closing the app with a silent progress notification and a finish alert. Stops completely when idle to save battery.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Switch(
+                checked = s.backgroundSyncEnabled,
+                onCheckedChange = { enabled ->
+                    vm.updateSettings { it.copy(backgroundSyncEnabled = enabled) }
+                    if (enabled) onEnsureNotifPermission()
+                },
+            )
+        }
+
+        HorizontalDivider()
         Text("Parabolic / yt-dlp", style = MaterialTheme.typography.titleMedium)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("flac", "mp3", "m4a").forEach { fmt ->

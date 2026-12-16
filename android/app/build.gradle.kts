@@ -6,12 +6,12 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersionName = (System.getenv("ECHODROP_VERSION") ?: "0.1.7").removePrefix("v")
+val appVersionName = (System.getenv("ECHODROP_VERSION") ?: "0.1.8").removePrefix("v")
 val appVersionCode = run {
     val parts = appVersionName.split(".").mapNotNull { it.filter(Char::isDigit).toIntOrNull() }
     val major = parts.getOrElse(0) { 0 }
     val minor = parts.getOrElse(1) { 1 }
-    val patch = parts.getOrElse(2) { 7 }
+    val patch = parts.getOrElse(2) { 8 }
     (major * 10000 + minor * 100 + patch).coerceAtLeast(1)
 }
 

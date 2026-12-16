@@ -7,10 +7,17 @@ enum class SourceMode(val label: String) {
     SLSKD("slskd Server (Soulseek)"),
 }
 
+data class PlaylistTrack(
+    val index: Int,
+    val title: String,
+    val url: String,
+)
+
 data class EchoDropSettings(
     val sourceMode: SourceMode = SourceMode.PARABOLIC_YTDLP,
     val audioFormat: String = "flac",
     val parallelDownloads: Int = 2,
+    val backgroundSyncEnabled: Boolean = true,
     val slskdUrl: String = "http://192.168.1.10:5030",
     val slskdApiKey: String = "",
     val slskdPreferLossless: Boolean = true,
@@ -33,6 +40,7 @@ class SettingsStore(context: Context) {
             sourceMode = mode,
             audioFormat = prefs.getString("audio_format", "flac") ?: "flac",
             parallelDownloads = prefs.getInt("parallel_downloads", 2).coerceIn(1, 4),
+            backgroundSyncEnabled = prefs.getBoolean("background_sync_enabled", true),
             slskdUrl = prefs.getString("slskd_url", "http://192.168.1.10:5030") ?: "http://192.168.1.10:5030",
             slskdApiKey = prefs.getString("slskd_api_key", "") ?: "",
             slskdPreferLossless = prefs.getBoolean("slskd_prefer_lossless", true),
@@ -53,6 +61,7 @@ class SettingsStore(context: Context) {
             .putString("source_mode", s.sourceMode.name)
             .putString("audio_format", s.audioFormat)
             .putInt("parallel_downloads", s.parallelDownloads.coerceIn(1, 4))
+            .putBoolean("background_sync_enabled", s.backgroundSyncEnabled)
             .putString("slskd_url", s.slskdUrl)
             .putString("slskd_api_key", s.slskdApiKey)
             .putBoolean("slskd_prefer_lossless", s.slskdPreferLossless)
@@ -81,7 +90,7 @@ data class SearchCandidate(
     val queueLength: Int = 0,
     val score: Double = 0.0,
     val url: String = "",
-    val trackUrls: List<Pair<Int, String>> = emptyList(),
+    val trackItems: List<PlaylistTrack> = emptyList(),
     val remoteFiles: List<Pair<String, Long>> = emptyList(),
 ) {
     val subtitle: String

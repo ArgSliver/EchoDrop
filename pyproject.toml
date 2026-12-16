@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "echodrop"
-version = "0.1.7"
+version = "0.1.8"
 description = "FOSS Linux GUI (GTK4 & Qt6) that pulls music via Parabolic/yt-dlp or slskd/Nicotine+, tags with MusicBrainz/Picard, and sanitizes/exports cleanly for Snowsky Echo Nano"
 readme = "README.md"
 license = "GPL-3.0-or-later"

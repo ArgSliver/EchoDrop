@@ -2,4 +2,4 @@
 
 __app_name__ = "EchoDrop"
 __app_id__ = "io.github.echodrop"
-__version__ = "0.1.7"
+__version__ = "0.1.8"

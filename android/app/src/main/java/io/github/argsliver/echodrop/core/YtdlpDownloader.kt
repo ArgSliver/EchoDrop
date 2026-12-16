@@ -190,9 +190,10 @@ class YtdlpDownloader(private val context: Context) {
             val uploader = entries.first().optString("playlist_uploader").ifBlank {
                 entries.first().optString("uploader").ifBlank { entries.first().optString("channel") }
             }.removeSuffix(" - Topic").trim()
-            val trackUrls = entries.mapIndexedNotNull { idx, obj ->
+            val trackItems = entries.mapIndexedNotNull { idx, obj ->
                 val url = resolveEntryUrl(obj)
-                if (url.isNotBlank()) (idx + 1) to url else null
+                val title = obj.optString("title").ifBlank { "Track ${idx + 1}" }
+                if (url.isNotBlank()) PlaylistTrack(idx + 1, title, url) else null
             }
             return listOf(
                 SearchCandidate(
@@ -204,7 +205,7 @@ class YtdlpDownloader(private val context: Context) {
                     format = "web-audio",
                     fileCount = entries.size,
                     url = resolvedUrl,
-                    trackUrls = trackUrls,
+                    trackItems = trackItems,
                 )
             )
         }
@@ -284,7 +285,7 @@ class YtdlpDownloader(private val context: Context) {
         destDir: File,
         audioFormat: String,
         processId: String,
-        parallelism: Int = 3,
+        parallelism: Int = 2,
         onProgress: (Float, String) -> Unit,
     ): List<File> {
         destDir.mkdirs()
@@ -292,8 +293,8 @@ class YtdlpDownloader(private val context: Context) {
         activeProcesses.clear()
 
         val workers = parallelism.coerceIn(1, 4)
-        if (candidate.trackUrls.size > 1 && workers > 1) {
-            return downloadTracksInParallel(candidate.trackUrls, destDir, audioFormat, processId, workers, onProgress)
+        if (candidate.trackItems.size > 1) {
+            return downloadTracksInParallel(candidate.trackItems, destDir, audioFormat, processId, workers, onProgress)
         }
 
         val resolvedUrl = if (isUrl(candidate.url)) normalizeUrl(candidate.url) else candidate.url
@@ -306,12 +307,13 @@ class YtdlpDownloader(private val context: Context) {
             isPlaylist = isPl,
         )
 
+        val shortTitle = candidate.title.take(45).ifBlank { "audio" }
         activeProcesses.add(processId)
         try {
-            YoutubeDL.getInstance().execute(req, processId) { progress, _, line ->
+            YoutubeDL.getInstance().execute(req, processId) { progress, _, _ ->
                 val p = if (progress >= 0f) (progress / 100f).coerceIn(0f, 1f) else 0.3f
-                val msg = line?.trim()?.take(90)?.ifBlank { "Downloading..." } ?: "Downloading (${progress.toInt()}%)..."
-                onProgress(p, msg)
+                val pctStr = if (progress >= 0f) " (${progress.toInt()}%)" else ""
+                onProgress(p, "Downloading: $shortTitle$pctStr")
             }
         } finally {
             activeProcesses.remove(processId)
@@ -325,7 +327,7 @@ class YtdlpDownloader(private val context: Context) {
     }
 
     private fun downloadTracksInParallel(
-        tracks: List<Pair<Int, String>>,
+        tracks: List<PlaylistTrack>,
         destDir: File,
         audioFormat: String,
         baseProcessId: String,
@@ -337,29 +339,35 @@ class YtdlpDownloader(private val context: Context) {
         val failed = AtomicInteger(0)
         val pool = Executors.newFixedThreadPool(workers)
 
-        onProgress(0.02f, "Downloading $total tracks ($workers parallel)...")
+        onProgress(0.02f, "Downloading 1/$total: ${tracks.first().title.take(45)}")
 
         try {
-            val futures = tracks.map { (trackNum, trackUrl) ->
+            val futures = tracks.map { track ->
                 pool.submit(Callable {
                     if (cancelled.get()) return@Callable
-                    val pid = "$baseProcessId-t$trackNum"
-                    val prefix = String.format("%02d", trackNum)
+                    val pid = "$baseProcessId-t${track.index}"
+                    val prefix = String.format("%02d", track.index)
+                    val shortTitle = track.title.take(42)
                     val req = buildAudioRequest(
-                        url = trackUrl,
+                        url = track.url,
                         outputTemplate = "${destDir.absolutePath}/$prefix - %(title).120B.%(ext)s",
                         audioFormat = audioFormat,
                         // Only download 1 thumbnail for the album — avoids redundant FFmpeg/IO on tracks 2..N
-                        writeThumbnail = (trackNum == 1),
+                        writeThumbnail = (track.index == 1),
                         isPlaylist = false,
                     )
                     activeProcesses.add(pid)
                     try {
+                        val doneSoFar = completed.get()
+                        onProgress(
+                            (doneSoFar.toFloat() / total.toFloat()).coerceAtLeast(0.02f),
+                            "Downloading ${doneSoFar + 1}/$total: $shortTitle",
+                        )
                         YoutubeDL.getInstance().execute(req, pid, null)
                         val done = completed.incrementAndGet()
                         onProgress(
                             done.toFloat() / total.toFloat(),
-                            "Downloaded $done/$total tracks ($workers parallel)...",
+                            "Downloaded $done/$total: $shortTitle",
                         )
                     } catch (e: Exception) {
                         if (!cancelled.get()) {
@@ -367,7 +375,7 @@ class YtdlpDownloader(private val context: Context) {
                             val done = completed.incrementAndGet()
                             onProgress(
                                 done.toFloat() / total.toFloat(),
-                                "Track $trackNum skipped ($done/$total done)...",
+                                "Skipped ${track.index}/$total: $shortTitle",
                             )
                         }
                     } finally {
