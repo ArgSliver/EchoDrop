@@ -37,6 +37,18 @@ class EchoDropApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val crashFile = java.io.File(filesDir, "last_crash.txt")
+                val text = buildString {
+                    appendLine("Thread: ${thread.name}")
+                    appendLine(throwable.stackTraceToString().take(3000))
+                }
+                crashFile.writeText(text)
+            }
+            prevHandler?.uncaughtException(thread, throwable)
+        }
         Thread {
             try {
                 _initState.value = YtdlpInitState.Initializing

@@ -10,7 +10,7 @@ enum class SourceMode(val label: String) {
 data class EchoDropSettings(
     val sourceMode: SourceMode = SourceMode.PARABOLIC_YTDLP,
     val audioFormat: String = "flac",
-    val parallelDownloads: Int = 3,
+    val parallelDownloads: Int = 2,
     val slskdUrl: String = "http://192.168.1.10:5030",
     val slskdApiKey: String = "",
     val slskdPreferLossless: Boolean = true,
@@ -32,7 +32,7 @@ class SettingsStore(context: Context) {
         return EchoDropSettings(
             sourceMode = mode,
             audioFormat = prefs.getString("audio_format", "flac") ?: "flac",
-            parallelDownloads = prefs.getInt("parallel_downloads", 3).coerceIn(1, 4),
+            parallelDownloads = prefs.getInt("parallel_downloads", 2).coerceIn(1, 4),
             slskdUrl = prefs.getString("slskd_url", "http://192.168.1.10:5030") ?: "http://192.168.1.10:5030",
             slskdApiKey = prefs.getString("slskd_api_key", "") ?: "",
             slskdPreferLossless = prefs.getBoolean("slskd_prefer_lossless", true),

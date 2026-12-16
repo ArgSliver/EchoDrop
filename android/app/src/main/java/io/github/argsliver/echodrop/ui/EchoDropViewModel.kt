@@ -10,6 +10,7 @@ import androidx.lifecycle.viewModelScope
 import io.github.argsliver.echodrop.EchoDropApp
 import io.github.argsliver.echodrop.YtdlpInitState
 import io.github.argsliver.echodrop.core.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,6 +51,17 @@ class EchoDropViewModel(application: Application) : AndroidViewModel(application
 
     init {
         val app = getApplication<EchoDropApp>()
+        // If a previous session crashed unexpectedly, surface its stacktrace in the Activity Log
+        runCatching {
+            val crashFile = File(app.filesDir, "last_crash.txt")
+            if (crashFile.isFile) {
+                val txt = crashFile.readText().trim()
+                crashFile.delete()
+                if (txt.isNotBlank()) {
+                    appendLog("[Previous Crash Report]\n$txt")
+                }
+            }
+        }
         viewModelScope.launch {
             app.initState.collect { st ->
                 if (_state.value.settings.sourceMode == SourceMode.PARABOLIC_YTDLP) {
@@ -125,8 +137,10 @@ class EchoDropViewModel(application: Application) : AndroidViewModel(application
                 appendLog(res)
                 _state.update { it.copy(busy = false, stageLabel = res, progress = 1f) }
                 refreshHealth()
-            } catch (e: Exception) {
-                fail("yt-dlp update failed: ${e.message}")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                fail("yt-dlp update failed: ${t.message ?: t.javaClass.simpleName}")
             }
         }
     }
@@ -169,8 +183,10 @@ class EchoDropViewModel(application: Application) : AndroidViewModel(application
                 } else {
                     _state.update { it.copy(busy = false, stageLabel = "Found ${results.size} result(s) — tap one to sync.", progress = 1f) }
                 }
-            } catch (e: Exception) {
-                fail("Search failed: ${e.message}")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                fail("Search failed: ${t.message ?: t.javaClass.simpleName}")
             }
         }
     }
@@ -185,8 +201,10 @@ class EchoDropViewModel(application: Application) : AndroidViewModel(application
                     getApplication<EchoDropApp>().awaitYtdlpReady()
                 }
                 runCandidateSync(candidate, q)
-            } catch (e: Exception) {
-                fail("Pipeline failed: ${e.message}")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                fail("Pipeline failed: ${t.message ?: t.javaClass.simpleName}")
             }
         }
     }
@@ -204,8 +222,10 @@ class EchoDropViewModel(application: Application) : AndroidViewModel(application
                 collectSafAudio(app, root, stageDir, staged)
                 if (staged.isEmpty()) throw RuntimeException("No supported audio files found in selected folder.")
                 processStagedFiles(staged, queryHint = root.name.orEmpty(), stageDir = stageDir, baseProgress = 0.15f)
-            } catch (e: Exception) {
-                fail("Local sanitize failed: ${e.message}")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                fail("Local sanitize failed: ${t.message ?: t.javaClass.simpleName}")
             } finally {
                 stageDir.deleteRecursively()
             }

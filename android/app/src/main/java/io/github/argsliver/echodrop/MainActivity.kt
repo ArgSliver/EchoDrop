@@ -1,8 +1,10 @@
 package io.github.argsliver.echodrop
 
+import android.app.Activity
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -64,6 +66,18 @@ class MainActivity : ComponentActivity() {
 fun EchoDropScreen(vm: EchoDropViewModel) {
     val state by vm.state.collectAsState()
     var selectedTab by remember { mutableIntStateOf(0) }
+    val activity = LocalContext.current as? Activity
+
+    DisposableEffect(state.busy) {
+        if (state.busy) {
+            activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
 
     val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) vm.setExportTreeUri(uri)
