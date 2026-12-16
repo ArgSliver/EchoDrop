@@ -18,6 +18,16 @@ build_appimage/
 *.AppImage.zsync
 SHA256SUMS.txt
 
+# Android / Gradle (NEVER commit signing keystores!)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+
 # Editor / OS
 .vscode/
 .idea/

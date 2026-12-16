@@ -60,7 +60,7 @@ class EchoDropConfig:
     # MusicBrainz / Picard settings
     picard_binary: str = "picard"
     picard_timeout_sec: int = 120
-    musicbrainz_user_agent: str = "EchoDrop/0.1.3 (https://github.com/echodrop/echodrop)"
+    musicbrainz_user_agent: str = "EchoDrop/0.1.4 (https://github.com/ArgSliver/EchoDrop)"
     fetch_cover_art: bool = True
 
     # Snowsky Echo Nano sanitization settings

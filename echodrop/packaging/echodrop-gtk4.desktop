@@ -1,9 +1,0 @@
-[Desktop Entry]
-Name=EchoDrop (GTK4)
-Comment=Download via Parabolic/yt-dlp or slskd+Nicotine+, tag with MusicBrainz, sanitize for Snowsky Echo Nano
-Exec=echodrop --ui gtk4
-Icon=echodrop
-Terminal=false
-Type=Application
-Categories=AudioVideo;Audio;Music;
-Keywords=music;soulseek;slskd;nicotine;parabolic;yt-dlp;musicbrainz;picard;snowsky;echo;
