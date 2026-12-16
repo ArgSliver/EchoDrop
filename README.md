@@ -83,50 +83,6 @@ chmod +x EchoDrop-*-x86_64.AppImage
 
 ---
 
-## Maintainer Setup: Making Obtainium Auto-Updates Work Smoothly
-
-Android requires **every APK update to be signed with the exact same signing key** (otherwise Android rejects the Obtainium update with a signature mismatch error) and requires **`versionCode` to increase** on every release.
-
-EchoDrop's `android/app/build.gradle.kts` automatically computes an increasing `versionCode` from the release tag (`0.1.4` → `104`, `0.2.0` → `200`, `1.0.0` → `10000`). To keep the signing key identical across all GitHub Actions builds:
-
-### 1. Generate ONE Release Keystore (do this once on your PC)
-```bash
-keytool -genkeypair -v \
-  -keystore echodrop-release.jks \
-  -keyalg RSA -keysize 2048 -validity 10000 \
-  -alias echodrop
-```
-> Keep `echodrop-release.jks` backed up privately (e.g. in your password manager) — **never commit it to git** (it is already ignored in `.gitignore`).
-
-### 2. Encode the Keystore as Base64
-```bash
-base64 -w 0 echodrop-release.jks > echodrop-release.jks.b64
-cat echodrop-release.jks.b64
-```
-
-### 3. Add 4 GitHub Repository Secrets
-In your GitHub repo, go to **Settings → Secrets and variables → Actions → New repository secret** and add:
-
-| Secret Name | Value |
-| --- | --- |
-| `ANDROID_KEYSTORE_BASE64` | Full single-line output of `base64 -w 0 echodrop-release.jks` |
-| `ANDROID_KEYSTORE_PASSWORD` | Your keystore password |
-| `ANDROID_KEY_ALIAS` | `echodrop` |
-| `ANDROID_KEY_PASSWORD` | Your key password |
-
-### 4. Release Any Future Update (Triggers BOTH Linux AppImage + Obtainium Android APK!)
-1. Bump version in `echodrop/__init__.py`, `pyproject.toml`, and `echodrop/core/config.py`.
-2. Commit, tag, and push:
-   ```bash
-   git commit -am "Release v0.1.5"
-   git push origin main
-   git tag v0.1.5
-   git push origin v0.1.5
-   ```
-GitHub Actions automatically runs all Linux + Android tests, builds `EchoDrop-0.1.5-x86_64.AppImage` + `.zsync` + persistently signed `EchoDrop-v0.1.5.apk`, and publishes the GitHub Release. Both **Gear Lever / AppImageUpdate** (Linux) and **Obtainium** (Android) pick it up automatically!
-
----
-
 ## Build Locally From Source
 
 ### Linux Desktop (Python + GTK4 / Qt6)
