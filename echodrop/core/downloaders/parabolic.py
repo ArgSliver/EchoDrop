@@ -34,6 +34,47 @@ from echodrop.core.models import SearchCandidate, SourceBackend
 
 PERCENT_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
 ITEM_RE = re.compile(r"\[download\]\s+Downloading\s+item\s+(\d+)\s+of\s+(\d+)")
+MPREB_BROWSE_RE = re.compile(r"music\.youtube\.com/browse/(MPREb_[A-Za-z0-9_-]+)", re.IGNORECASE)
+OLAK_PLAYLIST_RE = re.compile(r"OLAK5uy_[A-Za-z0-9_-]{20,}")
+
+
+def _resolve_ytm_album_url(url: str) -> str:
+    """Resolve YouTube Music /browse/MPREb_... album links to /playlist?list=OLAK5uy_..."""
+    trimmed = url.strip()
+    m = MPREB_BROWSE_RE.search(trimmed)
+    if not m:
+        return trimmed
+    browse_id = m.group(1)
+    try:
+        import requests
+
+        resp = requests.post(
+            "https://music.youtube.com/youtubei/v1/browse?prettyPrint=false",
+            json={
+                "context": {
+                    "client": {
+                        "clientName": "WEB_REMIX",
+                        "clientVersion": "1.20260101.01.00",
+                        "hl": "en",
+                        "gl": "US",
+                    }
+                },
+                "browseId": browse_id,
+            },
+            headers={
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+                "Origin": "https://music.youtube.com",
+                "Referer": "https://music.youtube.com/",
+            },
+            timeout=12,
+        )
+        if resp.ok:
+            hit = OLAK_PLAYLIST_RE.search(resp.text)
+            if hit:
+                return f"https://music.youtube.com/playlist?list={hit.group(0)}"
+    except Exception:
+        pass
+    return trimmed
 
 
 def _is_radio_mix_watch_url(url: str) -> bool:
@@ -269,10 +310,11 @@ class ParabolicDownloader(BaseDownloader):
             raise DownloaderError(msg)
         if cancel_flag:
             cancel_flag.check()
+        resolved_query = _resolve_ytm_album_url(query) if is_url(query) else query
         if progress_cb:
-            progress_cb(0.15, f"Querying Parabolic/yt-dlp for '{query.strip()}'...")
+            progress_cb(0.15, f"Querying Parabolic/yt-dlp for '{resolved_query.strip()}'...")
 
-        cmd = self.build_search_command(query)
+        cmd = self.build_search_command(resolved_query)
         try:
             proc = subprocess.run(
                 cmd,
@@ -289,16 +331,16 @@ class ParabolicDownloader(BaseDownloader):
         if cancel_flag:
             cancel_flag.check()
 
-        candidates = self.parse_search_json_lines(proc.stdout, query)
-        if not candidates and is_url(query):
+        candidates = self.parse_search_json_lines(proc.stdout, resolved_query)
+        if not candidates and is_url(resolved_query):
             # Fallback: URL may still be downloadable even if flat-playlist returned nothing
             candidates = [
                 SearchCandidate(
                     id="parabolic-direct-url",
                     source=SourceBackend.PARABOLIC,
-                    title=query.strip(),
+                    title=resolved_query.strip(),
                     format=self.config.parabolic_audio_format,
-                    url=query.strip(),
+                    url=resolved_query.strip(),
                     score=100.0,
                 )
             ]
@@ -321,8 +363,9 @@ class ParabolicDownloader(BaseDownloader):
             raise DownloaderError("Selected Parabolic candidate has no URL.")
 
         dest_dir.mkdir(parents=True, exist_ok=True)
-        is_pl = (candidate.file_count > 1) or _is_album_or_playlist_url(candidate.url)
-        cmd = self.build_download_command(candidate.url, dest_dir, is_playlist=is_pl)
+        resolved_url = _resolve_ytm_album_url(candidate.url)
+        is_pl = (candidate.file_count > 1) or _is_album_or_playlist_url(resolved_url)
+        cmd = self.build_download_command(resolved_url, dest_dir, is_playlist=is_pl)
         if progress_cb:
             progress_cb(0.05, f"Downloading audio via Parabolic/yt-dlp ({self.config.parabolic_audio_format.upper()})...")
 

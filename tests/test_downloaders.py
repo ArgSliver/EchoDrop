@@ -80,6 +80,20 @@ def test_parabolic_appimage_ytdlp_and_ytmusic_urls(tmp_path: Path, monkeypatch) 
     assert "--no-playlist" in dl_cmd
 
 
+def test_resolve_ytm_mpreb_album_url(monkeypatch) -> None:
+    import requests
+    from echodrop.core.downloaders.parabolic import _resolve_ytm_album_url
+
+    class FakeResp:
+        ok = True
+        text = '{"header":{"musicResponsiveHeaderRenderer":{}},"playlistId":"OLAK5uy_n1234567890abcdefghijkl"}'
+
+    monkeypatch.setattr(requests, "post", lambda *args, **kwargs: FakeResp())
+    resolved = _resolve_ytm_album_url("https://music.youtube.com/browse/MPREb_c4EcXQNvtk4")
+    assert resolved == "https://music.youtube.com/playlist?list=OLAK5uy_n1234567890abcdefghijkl"
+    assert _resolve_ytm_album_url("https://music.youtube.com/watch?v=abc") == "https://music.youtube.com/watch?v=abc"
+
+
 def test_slskd_rank_search_and_download_with_mock_server(tmp_path: Path) -> None:
     dl_dir = tmp_path / "slskd_downloads"
     album_folder = dl_dir / "Great Album (FLAC)"

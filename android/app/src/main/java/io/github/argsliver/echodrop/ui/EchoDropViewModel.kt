@@ -7,6 +7,7 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.argsliver.echodrop.EchoDropApp
+import io.github.argsliver.echodrop.YtdlpInitState
 import io.github.argsliver.echodrop.core.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,8 +45,25 @@ class EchoDropViewModel(application: Application) : AndroidViewModel(application
     private val audioExts = setOf("flac", "mp3", "m4a", "opus", "ogg", "wav")
     private val trackPrefixRe = Regex("^\\s*(\\d{1,3})\\s*[-._)\\s]+\\s*(.+)$")
 
+    private val urlInTextRe = Regex("""https?://\S+""", RegexOption.IGNORE_CASE)
+
     init {
+        val app = getApplication<EchoDropApp>()
+        viewModelScope.launch {
+            app.initState.collect { st ->
+                if (_state.value.settings.sourceMode == SourceMode.PARABOLIC_YTDLP) {
+                    _state.update { it.copy(healthText = formatYtdlpState(st, it.settings.audioFormat)) }
+                }
+            }
+        }
         refreshHealth()
+    }
+
+    private fun formatYtdlpState(st: YtdlpInitState, audioFormat: String): String = when (st) {
+        is YtdlpInitState.Initializing -> "Initializing on-device yt-dlp + FFmpeg..."
+        is YtdlpInitState.Updating -> "Updating on-device yt-dlp to latest..."
+        is YtdlpInitState.Ready -> "yt-dlp ${st.version} + FFmpeg + QuickJS ready (${audioFormat.uppercase()})"
+        is YtdlpInitState.Error -> "yt-dlp init error: ${st.message}"
     }
 
     fun onQueryChanged(value: String) {
@@ -53,10 +71,11 @@ class EchoDropViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun onSharedText(text: String) {
-        val cleaned = text.trim()
-        if (cleaned.isNotBlank()) {
-            _state.update { it.copy(query = cleaned) }
-            appendLog("Received shared link/query: $cleaned")
+        val raw = text.trim()
+        val extracted = urlInTextRe.find(raw)?.value?.trimEnd('.', ',', ')', ']') ?: raw
+        if (extracted.isNotBlank()) {
+            _state.update { it.copy(query = extracted) }
+            appendLog("Received shared link/query: $extracted")
         }
     }
 
@@ -87,11 +106,7 @@ class EchoDropViewModel(application: Application) : AndroidViewModel(application
             val msg = when (s.sourceMode) {
                 SourceMode.PARABOLIC_YTDLP -> {
                     val app = getApplication<EchoDropApp>()
-                    when {
-                        app.ytdlpReady -> "yt-dlp + FFmpeg + QuickJS ready (${s.audioFormat.uppercase()})"
-                        app.ytdlpInitError != null -> "yt-dlp init error: ${app.ytdlpInitError}"
-                        else -> "Initializing on-device yt-dlp + FFmpeg..."
-                    }
+                    formatYtdlpState(app.initState.value, s.audioFormat)
                 }
                 SourceMode.SLSKD -> SlskdClient(s).healthCheck().second
             }
@@ -104,9 +119,11 @@ class EchoDropViewModel(application: Application) : AndroidViewModel(application
         _state.update { it.copy(busy = true, stageLabel = "Updating on-device yt-dlp...", progress = 0.2f) }
         activeJob = viewModelScope.launch(Dispatchers.IO) {
             try {
+                getApplication<EchoDropApp>().awaitYtdlpReady()
                 val res = ytdlp.updateYtDlp()
                 appendLog(res)
                 _state.update { it.copy(busy = false, stageLabel = res, progress = 1f) }
+                refreshHealth()
             } catch (e: Exception) {
                 fail("yt-dlp update failed: ${e.message}")
             }
@@ -129,6 +146,13 @@ class EchoDropViewModel(application: Application) : AndroidViewModel(application
 
         activeJob = viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (s.sourceMode == SourceMode.PARABOLIC_YTDLP) {
+                    val app = getApplication<EchoDropApp>()
+                    if (!app.ytdlpReady) {
+                        updateProgress(0.05f, "Waiting for yt-dlp engine to finish starting...")
+                        app.awaitYtdlpReady()
+                    }
+                }
                 val results = when (s.sourceMode) {
                     SourceMode.PARABOLIC_YTDLP -> ytdlp.search(q) { p, m -> updateProgress(p * 0.2f, m) }
                     SourceMode.SLSKD -> SlskdClient(s).search(q) { p, m -> updateProgress(p * 0.3f, m) }
@@ -156,6 +180,9 @@ class EchoDropViewModel(application: Application) : AndroidViewModel(application
         _state.update { it.copy(busy = true, stageLabel = "Starting: ${candidate.title}", progress = 0.05f) }
         activeJob = viewModelScope.launch(Dispatchers.IO) {
             try {
+                if (candidate.source == SourceMode.PARABOLIC_YTDLP) {
+                    getApplication<EchoDropApp>().awaitYtdlpReady()
+                }
                 runCandidateSync(candidate, q)
             } catch (e: Exception) {
                 fail("Pipeline failed: ${e.message}")
@@ -268,7 +295,11 @@ class EchoDropViewModel(application: Application) : AndroidViewModel(application
             appendLog("[MusicBrainz] Keeping clean embedded tags ($artistHint — $albumHint).")
         }
 
-        val rawCover = mbMatch?.coverBytes ?: parsedList.firstNotNullOfOrNull { it.third }
+        val sidecarCover = stageDir.walkTopDown()
+            .filter { it.isFile && it.extension.lowercase() in setOf("jpg", "jpeg", "png", "webp") }
+            .firstOrNull()
+            ?.let { runCatching { it.readBytes() }.getOrNull() }
+        val rawCover = mbMatch?.coverBytes ?: parsedList.firstNotNullOfOrNull { it.third } ?: sidecarCover
         val resizedCover = if (rawCover != null && s.echoSanitizeEnabled) {
             EchoNanoSanitizer.toBaselineJpeg(rawCover, maxSize = s.echoCoverSize)
         } else {

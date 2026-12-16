@@ -13,7 +13,7 @@ import kotlin.math.abs
  * Mirrors the verified v0.1.3 Linux desktop algorithm.
  */
 class MusicBrainzClient(
-    private val userAgent: String = "EchoDropAndroid/0.1.4 (https://github.com/ArgSliver/EchoDrop)",
+    private val userAgent: String = "EchoDropAndroid/0.1.5 (https://github.com/ArgSliver/EchoDrop)",
 ) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
