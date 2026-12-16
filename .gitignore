@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# AppImage build artifacts
+build_appimage/
+*.AppImage
+*.AppImage.zsync
+SHA256SUMS.txt
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*~
