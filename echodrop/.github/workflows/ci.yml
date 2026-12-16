@@ -1,0 +1,44 @@
+name: CI Tests (Linux & Android)
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  linux-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies (GTK4, Libadwaita, Qt6, audio tools)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 \
+            python3-pyqt6 python3-mutagen python3-pil python3-requests python3-pytest \
+            ffmpeg flac xvfb
+
+      - name: Run Linux test suite (core, sanitizer, downloaders, GTK4 & Qt6 smoke tests)
+        run: |
+          PYTHONPATH=. /usr/bin/python3 -m pytest -v
+
+  android-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Run Android unit tests
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew testReleaseUnitTest --no-daemon

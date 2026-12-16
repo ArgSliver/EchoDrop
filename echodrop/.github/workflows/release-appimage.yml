@@ -1,0 +1,154 @@
+name: Build & Release (Linux AppImage + Android Obtainium APK)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (e.g. 0.1.4) — leave blank to use pyproject.toml version"
+        required: false
+        default: ""
+      publish_release:
+        description: "Create/update a GitHub Release with AppImage (.zsync) + Android APK"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve semantic version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.version }}" ]; then
+            RAW="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW="${GITHUB_REF#refs/tags/v}"
+          else
+            RAW="$(/usr/bin/python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
+          fi
+          CLEAN="${RAW#v}"
+          echo "version=${CLEAN}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${CLEAN}" >> "$GITHUB_OUTPUT"
+
+  build-linux-appimage:
+    needs: resolve-version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build & test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 \
+            python3-pyqt6 python3-mutagen python3-pil python3-requests python3-pytest \
+            squashfs-tools desktop-file-utils librsvg2-bin zsync \
+            ffmpeg flac xvfb curl
+
+      - name: Run Linux unit & GUI smoke tests
+        run: PYTHONPATH=. /usr/bin/python3 -m pytest -v
+
+      - name: Build x86_64 AppImage with embedded gh-releases-zsync auto-update info
+        env:
+          APPIMAGE_VERSION: ${{ needs.resolve-version.outputs.version }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          chmod +x scripts/build_appimage.sh
+          ./scripts/build_appimage.sh
+
+      - name: Smoke-test built AppImage (Qt6, GTK4, Nicotine+ plugin)
+        env:
+          APP: dist/EchoDrop-${{ needs.resolve-version.outputs.version }}-x86_64.AppImage
+        run: |
+          TMPHOME="$(mktemp -d)"
+          HOME="$TMPHOME" "$APP" --appimage-extract-and-run --list-toolkits
+          HOME="$TMPHOME" QT_QPA_PLATFORM=offscreen "$APP" --appimage-extract-and-run --ui qt6 --smoke-test
+          HOME="$TMPHOME" GSK_RENDERER=cairo LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a "$APP" --appimage-extract-and-run --ui gtk4 --smoke-test
+          HOME="$TMPHOME" "$APP" --appimage-extract-and-run --install-nicotine-plugin
+          test -f "dist/EchoDrop-${{ needs.resolve-version.outputs.version }}-x86_64.AppImage.zsync"
+          rm -rf "$TMPHOME"
+
+      - name: Upload Linux AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-appimage
+          path: |
+            dist/EchoDrop-${{ needs.resolve-version.outputs.version }}-x86_64.AppImage
+            dist/EchoDrop-${{ needs.resolve-version.outputs.version }}-x86_64.AppImage.zsync
+
+  build-android-apk:
+    needs: resolve-version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Decode persistent Android release keystore (for seamless Obtainium updates)
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/echodrop-release.jks"
+          echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/echodrop-release.jks" >> "$GITHUB_ENV"
+
+      - name: Run Android tests & build signed release APK
+        working-directory: android
+        env:
+          ECHODROP_VERSION: ${{ needs.resolve-version.outputs.version }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew testReleaseUnitTest assembleRelease --no-daemon
+          mkdir -p ../dist
+          cp app/build/outputs/apk/release/app-release.apk "../dist/EchoDrop-v${ECHODROP_VERSION}.apk"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/EchoDrop-v${{ needs.resolve-version.outputs.version }}.apk
+
+  publish-release:
+    needs: [resolve-version, build-linux-appimage, build-android-apk]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum EchoDrop-* > SHA256SUMS.txt
+
+      - name: Publish GitHub Release (AppImage + .zsync + Obtainium Android APK)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-version.outputs.tag }}
+          name: EchoDrop ${{ needs.resolve-version.outputs.tag }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            release-assets/EchoDrop-${{ needs.resolve-version.outputs.version }}-x86_64.AppImage
+            release-assets/EchoDrop-${{ needs.resolve-version.outputs.version }}-x86_64.AppImage.zsync
+            release-assets/EchoDrop-v${{ needs.resolve-version.outputs.version }}.apk
+            release-assets/SHA256SUMS.txt

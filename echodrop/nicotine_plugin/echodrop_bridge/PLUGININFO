@@ -1,0 +1,4 @@
+Name = EchoDrop Bridge
+Authors = ["EchoDrop Contributors"]
+Version = 0.1.0
+Description = Connects Nicotine+ completed downloads and searches directly to EchoDrop for automatic MusicBrainz tagging and Snowsky Echo Nano sanitization.

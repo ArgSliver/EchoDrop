@@ -1,0 +1,331 @@
+package io.github.argsliver.echodrop.ui
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import io.github.argsliver.echodrop.EchoDropApp
+import io.github.argsliver.echodrop.core.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.UUID
+
+data class UiState(
+    val settings: EchoDropSettings = EchoDropSettings(),
+    val query: String = "",
+    val busy: Boolean = false,
+    val stageLabel: String = "Idle — paste an album, song, or URL",
+    val progress: Float = 0f,
+    val healthText: String = "Ready",
+    val candidates: List<SearchCandidate> = emptyList(),
+    val logs: List<String> = emptyList(),
+)
+
+class EchoDropViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val store = SettingsStore(application)
+    private val ytdlp = YtdlpDownloader(application)
+    private val mb = MusicBrainzClient()
+    private val exporter = EchoExporter(application)
+
+    private val _state = MutableStateFlow(UiState(settings = store.load()))
+    val state: StateFlow<UiState> = _state
+
+    private var activeJob: Job? = null
+    private var activeProcessId: String? = null
+
+    private val audioExts = setOf("flac", "mp3", "m4a", "opus", "ogg", "wav")
+    private val trackPrefixRe = Regex("^\\s*(\\d{1,3})\\s*[-._)\\s]+\\s*(.+)$")
+
+    init {
+        refreshHealth()
+    }
+
+    fun onQueryChanged(value: String) {
+        _state.update { it.copy(query = value) }
+    }
+
+    fun onSharedText(text: String) {
+        val cleaned = text.trim()
+        if (cleaned.isNotBlank()) {
+            _state.update { it.copy(query = cleaned) }
+            appendLog("Received shared link/query: $cleaned")
+        }
+    }
+
+    fun updateSettings(transform: (EchoDropSettings) -> EchoDropSettings) {
+        val updated = transform(_state.value.settings)
+        store.save(updated)
+        _state.update { it.copy(settings = updated) }
+        refreshHealth()
+    }
+
+    fun setExportTreeUri(uri: Uri) {
+        val app = getApplication<Application>()
+        runCatching {
+            app.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }
+        val doc = DocumentFile.fromTreeUri(app, uri)
+        val label = doc?.name?.ifBlank { uri.lastPathSegment } ?: uri.toString()
+        updateSettings { it.copy(exportTreeUri = uri.toString(), exportTreeLabel = label) }
+        appendLog("Export folder set to: $label")
+    }
+
+    fun refreshHealth() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val s = _state.value.settings
+            val msg = when (s.sourceMode) {
+                SourceMode.PARABOLIC_YTDLP -> {
+                    val app = getApplication<EchoDropApp>()
+                    when {
+                        app.ytdlpReady -> "yt-dlp + FFmpeg + QuickJS ready (${s.audioFormat.uppercase()})"
+                        app.ytdlpInitError != null -> "yt-dlp init error: ${app.ytdlpInitError}"
+                        else -> "Initializing on-device yt-dlp + FFmpeg..."
+                    }
+                }
+                SourceMode.SLSKD -> SlskdClient(s).healthCheck().second
+            }
+            _state.update { it.copy(healthText = msg) }
+        }
+    }
+
+    fun updateYtDlpEngine() {
+        if (_state.value.busy) return
+        _state.update { it.copy(busy = true, stageLabel = "Updating on-device yt-dlp...", progress = 0.2f) }
+        activeJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val res = ytdlp.updateYtDlp()
+                appendLog(res)
+                _state.update { it.copy(busy = false, stageLabel = res, progress = 1f) }
+            } catch (e: Exception) {
+                fail("yt-dlp update failed: ${e.message}")
+            }
+        }
+    }
+
+    fun cancelActive() {
+        activeProcessId?.let { ytdlp.cancel(it) }
+        activeJob?.cancel()
+        _state.update { it.copy(busy = false, stageLabel = "Cancelled", progress = 0f) }
+        appendLog("Cancelled active task.")
+    }
+
+    fun search(autoGrabFirst: Boolean) {
+        val q = _state.value.query.trim()
+        if (q.isEmpty() || _state.value.busy) return
+        val s = _state.value.settings
+        _state.update { it.copy(busy = true, stageLabel = "Searching...", progress = 0.08f, candidates = emptyList()) }
+        appendLog("[Search] $q (${s.sourceMode.label})")
+
+        activeJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val results = when (s.sourceMode) {
+                    SourceMode.PARABOLIC_YTDLP -> ytdlp.search(q) { p, m -> updateProgress(p * 0.2f, m) }
+                    SourceMode.SLSKD -> SlskdClient(s).search(q) { p, m -> updateProgress(p * 0.3f, m) }
+                }
+                _state.update { it.copy(candidates = results) }
+                appendLog("[Search] Found ${results.size} result(s).")
+                if (results.isEmpty()) {
+                    _state.update { it.copy(busy = false, stageLabel = "No results found.", progress = 0f) }
+                    return@launch
+                }
+                if (autoGrabFirst) {
+                    runCandidateSync(results.first(), q)
+                } else {
+                    _state.update { it.copy(busy = false, stageLabel = "Found ${results.size} result(s) — tap one to sync.", progress = 1f) }
+                }
+            } catch (e: Exception) {
+                fail("Search failed: ${e.message}")
+            }
+        }
+    }
+
+    fun grabCandidate(candidate: SearchCandidate) {
+        if (_state.value.busy) return
+        val q = _state.value.query.trim()
+        _state.update { it.copy(busy = true, stageLabel = "Starting: ${candidate.title}", progress = 0.05f) }
+        activeJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                runCandidateSync(candidate, q)
+            } catch (e: Exception) {
+                fail("Pipeline failed: ${e.message}")
+            }
+        }
+    }
+
+    fun sanitizeLocalFolder(treeUri: Uri) {
+        if (_state.value.busy) return
+        _state.update { it.copy(busy = true, stageLabel = "Staging local folder...", progress = 0.05f) }
+        activeJob = viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val stageDir = File(app.cacheDir, "local-${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
+            try {
+                val root = DocumentFile.fromTreeUri(app, treeUri)
+                    ?: throw RuntimeException("Cannot read selected folder")
+                val staged = mutableListOf<File>()
+                collectSafAudio(app, root, stageDir, staged)
+                if (staged.isEmpty()) throw RuntimeException("No supported audio files found in selected folder.")
+                processStagedFiles(staged, queryHint = root.name.orEmpty(), stageDir = stageDir, baseProgress = 0.15f)
+            } catch (e: Exception) {
+                fail("Local sanitize failed: ${e.message}")
+            } finally {
+                stageDir.deleteRecursively()
+            }
+        }
+    }
+
+    private fun collectSafAudio(app: Application, dir: DocumentFile, dest: File, out: MutableList<File>) {
+        for (doc in dir.listFiles()) {
+            if (doc.isDirectory) {
+                collectSafAudio(app, doc, dest, out)
+            } else if (doc.isFile) {
+                val name = doc.name ?: continue
+                val ext = name.substringAfterLast('.', "").lowercase()
+                if (ext !in audioExts) continue
+                val local = File(dest, name)
+                app.contentResolver.openInputStream(doc.uri)?.use { inp ->
+                    local.outputStream().use { inp.copyTo(it) }
+                }
+                out += local
+            }
+        }
+    }
+
+    private fun runCandidateSync(candidate: SearchCandidate, queryHint: String) {
+        val s = _state.value.settings
+        if (candidate.source == SourceMode.SLSKD) {
+            updateProgress(0.4f, "Queueing download on slskd server...")
+            val msg = SlskdClient(s).enqueueDownload(candidate)
+            appendLog("[slskd] $msg")
+            _state.update { it.copy(busy = false, stageLabel = msg, progress = 1f) }
+            return
+        }
+
+        val app = getApplication<Application>()
+        val jobId = UUID.randomUUID().toString().take(8)
+        val stageDir = File(app.cacheDir, "job-$jobId").apply { mkdirs() }
+        activeProcessId = jobId
+        try {
+            updateProgress(0.15f, "Downloading audio (${s.audioFormat.uppercase()})...")
+            val files = ytdlp.download(candidate, stageDir, s.audioFormat, jobId) { p, msg ->
+                updateProgress(0.15f + p * 0.40f, msg)
+            }
+            appendLog("[Download] Downloaded ${files.size} track(s).")
+            processStagedFiles(
+                files = files,
+                queryHint = queryHint.takeIf { !ytdlp.isUrl(it) }.orEmpty().ifBlank { candidate.album.ifBlank { candidate.title } },
+                stageDir = stageDir,
+                baseProgress = 0.55f,
+            )
+        } finally {
+            activeProcessId = null
+            stageDir.deleteRecursively()
+        }
+    }
+
+    private fun processStagedFiles(files: List<File>, queryHint: String, stageDir: File, baseProgress: Float) {
+        val s = _state.value.settings
+        val parsedList = files.mapIndexed { idx, file ->
+            val (tags, embeddedArt) = if (file.extension.equals("flac", true)) {
+                EchoNanoSanitizer.readFlacBasicTags(file)
+            } else {
+                emptyMap<String, String>() to null
+            }
+            val stem = file.nameWithoutExtension
+            val m = trackPrefixRe.matchEntire(stem)
+            val guessTrack = tags["tracknumber"]?.let { EchoNanoSanitizer.parsePlainTrackNumber(it, idx + 1).first }
+                ?: m?.groupValues?.get(1)?.toIntOrNull()
+                ?: (idx + 1)
+            val guessTitle = tags["title"]?.ifBlank { null } ?: m?.groupValues?.get(2)?.trim() ?: stem
+            val guessArtist = tags["artist"].orEmpty()
+            val guessAlbum = mb.cleanAlbumGuess(tags["album"].orEmpty())
+            Triple(file, TrackMeta(guessTitle, guessArtist, guessAlbum, guessTrack, tags["date"].orEmpty(), tags["genre"].orEmpty()), embeddedArt)
+        }
+
+        val artistHint = parsedList.map { it.second.artist.substringBefore(",").trim() }.filter { it.isNotBlank() }
+            .groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+            ?: queryHint.substringBefore(" - ", "").trim()
+        val albumHint = parsedList.map { it.second.album }.filter { it.isNotBlank() }
+            .groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+            ?: mb.cleanAlbumGuess(queryHint.substringAfter(" - ", queryHint))
+        val localTitles = parsedList.map { it.second.title }
+
+        updateProgress(baseProgress + 0.05f, "Looking up '$artistHint - $albumHint' on MusicBrainz...")
+        val mbMatch = mb.lookupRelease(artistHint, albumHint, localTitles, files.size, s.fetchCoverArt)
+        if (mbMatch != null) {
+            appendLog("[MusicBrainz] Matched: ${mbMatch.artist} — ${mbMatch.album} (${mbMatch.year})")
+        } else {
+            appendLog("[MusicBrainz] Keeping clean embedded tags ($artistHint — $albumHint).")
+        }
+
+        val rawCover = mbMatch?.coverBytes ?: parsedList.firstNotNullOfOrNull { it.third }
+        val resizedCover = if (rawCover != null && s.echoSanitizeEnabled) {
+            EchoNanoSanitizer.toBaselineJpeg(rawCover, maxSize = s.echoCoverSize)
+        } else {
+            null
+        }
+
+        updateProgress(baseProgress + 0.22f, "Sanitizing for Snowsky Echo Nano...")
+        val ready = mutableListOf<Pair<File, TrackMeta>>()
+        var id3Fixed = 0
+        parsedList.forEachIndexed { idx, (file, existing, _) ->
+            val mbTr = mbMatch?.tracks?.minByOrNull { (pos, title) ->
+                val sim = mb.textSimilarity(existing.title, title)
+                val posBonus = if (pos == existing.trackNumber) 0.35 else 0.0
+                -(sim + posBonus)
+            }
+            val finalMeta = TrackMeta(
+                title = mbTr?.second?.ifBlank { existing.title } ?: existing.title,
+                artist = mbMatch?.artist?.ifBlank { existing.artist } ?: existing.artist.ifBlank { artistHint.ifBlank { "Unknown Artist" } },
+                album = mbMatch?.album?.ifBlank { existing.album } ?: existing.album.ifBlank { albumHint.ifBlank { "Singles" } },
+                trackNumber = mbTr?.first ?: existing.trackNumber,
+                year = mbMatch?.year?.ifBlank { existing.year } ?: existing.year,
+                genre = mbMatch?.genre?.ifBlank { existing.genre } ?: existing.genre,
+                albumArtist = mbMatch?.artist ?: artistHint,
+                coverJpeg = resizedCover?.first,
+            )
+            if (s.echoSanitizeEnabled) {
+                when (file.extension.lowercase()) {
+                    "flac" -> {
+                        if (EchoNanoSanitizer.writeCleanFlac(file, finalMeta, s.echoKeepAlbumArtist, resizedCover)) {
+                            id3Fixed++
+                        }
+                    }
+                    "mp3" -> EchoNanoSanitizer.writeCleanMp3Id3v23(file, finalMeta, s.echoKeepAlbumArtist, resizedCover?.first)
+                }
+            }
+            ready += file to finalMeta
+        }
+
+        updateProgress(baseProgress + 0.35f, "Exporting sequentially for Snowsky Echo Nano...")
+        val summary = exporter.exportOrdered(ready, s) { p, msg ->
+            updateProgress(baseProgress + 0.35f + p * (0.65f - baseProgress).coerceAtLeast(0.1f), msg)
+        }
+        val extra = if (id3Fixed > 0) " (fixed $id3Fixed FLAC ID3 header(s))" else ""
+        appendLog("[Done] $summary$extra")
+        _state.update { it.copy(busy = false, stageLabel = "Done! $summary", progress = 1f) }
+    }
+
+    private fun updateProgress(progress: Float, message: String) {
+        _state.update { it.copy(progress = progress.coerceIn(0f, 1f), stageLabel = message) }
+    }
+
+    private fun appendLog(line: String) {
+        _state.update { it.copy(logs = (it.logs + line).takeLast(60)) }
+    }
+
+    private fun fail(message: String) {
+        appendLog("[Error] $message")
+        _state.update { it.copy(busy = false, stageLabel = message, progress = 0f) }
+    }
+}
