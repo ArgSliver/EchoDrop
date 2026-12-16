@@ -315,6 +315,21 @@ private fun SettingsTab(
                 )
             }
         }
+        Text(
+            "Tip: MP3 or M4A is much faster & smaller for YouTube Music (which streams lossy audio).",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text("Parallel Album Track Downloads", style = MaterialTheme.typography.labelLarge)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(1, 2, 3, 4).forEach { count ->
+                FilterChip(
+                    selected = s.parallelDownloads == count,
+                    onClick = { vm.updateSettings { it.copy(parallelDownloads = count) } },
+                    label = { Text("${count}x") },
+                )
+            }
+        }
         OutlinedButton(onClick = { vm.updateYtDlpEngine() }, enabled = !state.busy) {
             Text("Update On-Device yt-dlp Engine")
         }

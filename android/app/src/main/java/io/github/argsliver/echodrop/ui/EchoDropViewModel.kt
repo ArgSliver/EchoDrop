@@ -2,6 +2,7 @@ package io.github.argsliver.echodrop.ui
 
 import android.app.Application
 import android.content.Intent
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
@@ -243,14 +244,17 @@ class EchoDropViewModel(application: Application) : AndroidViewModel(application
         val stageDir = File(app.cacheDir, "job-$jobId").apply { mkdirs() }
         activeProcessId = jobId
         try {
-            updateProgress(0.15f, "Downloading audio (${s.audioFormat.uppercase()})...")
-            val files = ytdlp.download(candidate, stageDir, s.audioFormat, jobId) { p, msg ->
+            val workers = s.parallelDownloads.coerceIn(1, 4)
+            updateProgress(0.15f, "Downloading audio (${s.audioFormat.uppercase()}, ${workers}x parallel)...")
+            val files = ytdlp.download(candidate, stageDir, s.audioFormat, jobId, workers) { p, msg ->
                 updateProgress(0.15f + p * 0.40f, msg)
             }
             appendLog("[Download] Downloaded ${files.size} track(s).")
             processStagedFiles(
                 files = files,
                 queryHint = queryHint.takeIf { !ytdlp.isUrl(it) }.orEmpty().ifBlank { candidate.album.ifBlank { candidate.title } },
+                candidateArtist = candidate.artist,
+                candidateAlbum = candidate.album,
                 stageDir = stageDir,
                 baseProgress = 0.55f,
             )
@@ -260,31 +264,58 @@ class EchoDropViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    private fun processStagedFiles(files: List<File>, queryHint: String, stageDir: File, baseProgress: Float) {
+    private fun readAnyAudioTags(file: File): Pair<Map<String, String>, ByteArray?> {
+        if (file.extension.equals("flac", true)) {
+            return EchoNanoSanitizer.readFlacBasicTags(file)
+        }
+        val tags = mutableMapOf<String, String>()
+        var art: ByteArray? = null
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(file.absolutePath)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }?.let { tags["title"] = it }
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)?.takeIf { it.isNotBlank() }?.let { tags["artist"] = it }
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)?.takeIf { it.isNotBlank() }?.let { tags["album"] = it }
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CD_TRACK_NUMBER)?.takeIf { it.isNotBlank() }?.let { tags["tracknumber"] = it }
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_YEAR)?.takeIf { it.isNotBlank() }?.let { tags["date"] = it }
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_GENRE)?.takeIf { it.isNotBlank() }?.let { tags["genre"] = it }
+            art = retriever.embeddedPicture
+        } catch (_: Exception) {
+            // Best-effort metadata read; filename parsing still works
+        } finally {
+            runCatching { retriever.release() }
+        }
+        return tags to art
+    }
+
+    private fun processStagedFiles(
+        files: List<File>,
+        queryHint: String,
+        candidateArtist: String = "",
+        candidateAlbum: String = "",
+        stageDir: File,
+        baseProgress: Float,
+    ) {
         val s = _state.value.settings
         val parsedList = files.mapIndexed { idx, file ->
-            val (tags, embeddedArt) = if (file.extension.equals("flac", true)) {
-                EchoNanoSanitizer.readFlacBasicTags(file)
-            } else {
-                emptyMap<String, String>() to null
-            }
+            val (tags, embeddedArt) = readAnyAudioTags(file)
             val stem = file.nameWithoutExtension
             val m = trackPrefixRe.matchEntire(stem)
             val guessTrack = tags["tracknumber"]?.let { EchoNanoSanitizer.parsePlainTrackNumber(it, idx + 1).first }
                 ?: m?.groupValues?.get(1)?.toIntOrNull()
                 ?: (idx + 1)
             val guessTitle = tags["title"]?.ifBlank { null } ?: m?.groupValues?.get(2)?.trim() ?: stem
-            val guessArtist = tags["artist"].orEmpty()
+            val guessArtist = tags["artist"].orEmpty().removeSuffix(" - Topic").trim()
             val guessAlbum = mb.cleanAlbumGuess(tags["album"].orEmpty())
             Triple(file, TrackMeta(guessTitle, guessArtist, guessAlbum, guessTrack, tags["date"].orEmpty(), tags["genre"].orEmpty()), embeddedArt)
         }
 
         val artistHint = parsedList.map { it.second.artist.substringBefore(",").trim() }.filter { it.isNotBlank() }
             .groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
-            ?: queryHint.substringBefore(" - ", "").trim()
+            ?: candidateArtist.removeSuffix(" - Topic").trim().ifBlank { queryHint.substringBefore(" - ", "").trim() }
         val albumHint = parsedList.map { it.second.album }.filter { it.isNotBlank() }
             .groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
-            ?: mb.cleanAlbumGuess(queryHint.substringAfter(" - ", queryHint))
+            ?: mb.cleanAlbumGuess(candidateAlbum.ifBlank { queryHint.substringAfter(" - ", queryHint) })
         val localTitles = parsedList.map { it.second.title }
 
         updateProgress(baseProgress + 0.05f, "Looking up '$artistHint - $albumHint' on MusicBrainz...")

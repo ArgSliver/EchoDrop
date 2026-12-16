@@ -209,6 +209,8 @@ class ParabolicDownloader(BaseDownloader):
             "--newline",
             "--no-warnings",
             "--ignore-errors",
+            "--concurrent-fragments",
+            "4",
             "--retries",
             "5",
             "--fragment-retries",

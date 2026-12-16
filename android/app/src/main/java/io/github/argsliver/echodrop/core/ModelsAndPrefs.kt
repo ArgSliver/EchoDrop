@@ -10,6 +10,7 @@ enum class SourceMode(val label: String) {
 data class EchoDropSettings(
     val sourceMode: SourceMode = SourceMode.PARABOLIC_YTDLP,
     val audioFormat: String = "flac",
+    val parallelDownloads: Int = 3,
     val slskdUrl: String = "http://192.168.1.10:5030",
     val slskdApiKey: String = "",
     val slskdPreferLossless: Boolean = true,
@@ -31,6 +32,7 @@ class SettingsStore(context: Context) {
         return EchoDropSettings(
             sourceMode = mode,
             audioFormat = prefs.getString("audio_format", "flac") ?: "flac",
+            parallelDownloads = prefs.getInt("parallel_downloads", 3).coerceIn(1, 4),
             slskdUrl = prefs.getString("slskd_url", "http://192.168.1.10:5030") ?: "http://192.168.1.10:5030",
             slskdApiKey = prefs.getString("slskd_api_key", "") ?: "",
             slskdPreferLossless = prefs.getBoolean("slskd_prefer_lossless", true),
@@ -50,6 +52,7 @@ class SettingsStore(context: Context) {
         prefs.edit()
             .putString("source_mode", s.sourceMode.name)
             .putString("audio_format", s.audioFormat)
+            .putInt("parallel_downloads", s.parallelDownloads.coerceIn(1, 4))
             .putString("slskd_url", s.slskdUrl)
             .putString("slskd_api_key", s.slskdApiKey)
             .putBoolean("slskd_prefer_lossless", s.slskdPreferLossless)
@@ -78,6 +81,7 @@ data class SearchCandidate(
     val queueLength: Int = 0,
     val score: Double = 0.0,
     val url: String = "",
+    val trackUrls: List<Pair<Int, String>> = emptyList(),
     val remoteFiles: List<Pair<String, Long>> = emptyList(),
 ) {
     val subtitle: String

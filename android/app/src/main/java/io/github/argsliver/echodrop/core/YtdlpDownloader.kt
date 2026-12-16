@@ -10,10 +10,17 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * On-device Parabolic / yt-dlp downloader powered by youtubedl-android (bundles Python, yt-dlp, FFmpeg, QuickJS).
+ * Supports concurrent multi-track album downloading, native MPREb_ -> OLAK5uy_ album resolution,
+ * and fast mobile FFmpeg presets.
  */
 class YtdlpDownloader(private val context: Context) {
 
@@ -21,6 +28,9 @@ class YtdlpDownloader(private val context: Context) {
     private val albumPrefixRe = Regex("^(?:Album|EP|Single)\\s*[-–—:]\\s*", RegexOption.IGNORE_CASE)
     private val mprebBrowseRe = Regex("""music\.youtube\.com/browse/(MPREb_[A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
     private val olakPlaylistRe = Regex("""OLAK5uy_[A-Za-z0-9_-]{20,}""")
+
+    private val activeProcesses = ConcurrentHashMap.newKeySet<String>()
+    private val cancelled = AtomicBoolean(false)
 
     private val http = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -112,6 +122,16 @@ class YtdlpDownloader(private val context: Context) {
             (list.isNotBlank() && !list.startsWith("RD") && !list.startsWith("LM"))
     }
 
+    private fun resolveEntryUrl(obj: JSONObject): String {
+        val rawUrl = obj.optString("webpage_url").ifBlank { obj.optString("url") }
+        val id = obj.optString("id")
+        return when {
+            rawUrl.startsWith("http://", true) || rawUrl.startsWith("https://", true) -> rawUrl
+            id.isNotBlank() -> "https://music.youtube.com/watch?v=$id"
+            else -> ""
+        }
+    }
+
     fun updateYtDlp(): String {
         val status = YoutubeDL.getInstance().updateYoutubeDL(context, YoutubeDL.UpdateChannel.STABLE)
         val ver = runCatching { YoutubeDL.getInstance().version(context) }.getOrNull().orEmpty()
@@ -167,7 +187,13 @@ class YtdlpDownloader(private val context: Context) {
         if (isUrl(resolvedUrl) && entries.size > 1) {
             val rawPl = entries.first().optString("playlist_title").ifBlank { entries.first().optString("album", "Album") }
             val cleanPl = albumPrefixRe.replace(rawPl, "").trim().ifBlank { rawPl }
-            val uploader = entries.first().optString("playlist_uploader").ifBlank { entries.first().optString("uploader") }
+            val uploader = entries.first().optString("playlist_uploader").ifBlank {
+                entries.first().optString("uploader").ifBlank { entries.first().optString("channel") }
+            }.removeSuffix(" - Topic").trim()
+            val trackUrls = entries.mapIndexedNotNull { idx, obj ->
+                val url = resolveEntryUrl(obj)
+                if (url.isNotBlank()) (idx + 1) to url else null
+            }
             return listOf(
                 SearchCandidate(
                     id = "ytdlp-pl-${entries.first().optString("playlist_id", "0")}",
@@ -178,21 +204,22 @@ class YtdlpDownloader(private val context: Context) {
                     format = "web-audio",
                     fileCount = entries.size,
                     url = resolvedUrl,
+                    trackUrls = trackUrls,
                 )
             )
         }
 
         return entries.mapIndexed { idx, obj ->
-            var url = obj.optString("webpage_url").ifBlank { obj.optString("url") }
+            val url = resolveEntryUrl(obj)
             val id = obj.optString("id", idx.toString())
-            if (url.isNotBlank() && !url.startsWith("http")) {
-                url = "https://www.youtube.com/watch?v=$id"
-            }
+            val artist = obj.optString("artist").ifBlank {
+                obj.optString("uploader").ifBlank { obj.optString("channel") }
+            }.removeSuffix(" - Topic").trim()
             SearchCandidate(
                 id = "ytdlp-$id",
                 source = SourceMode.PARABOLIC_YTDLP,
                 title = obj.optString("title", "Untitled"),
-                artist = obj.optString("artist").ifBlank { obj.optString("uploader") },
+                artist = artist,
                 album = albumPrefixRe.replace(obj.optString("album"), "").trim(),
                 format = "web-audio",
                 fileCount = 1,
@@ -201,56 +228,184 @@ class YtdlpDownloader(private val context: Context) {
         }
     }
 
+    private fun buildAudioRequest(
+        url: String,
+        outputTemplate: String,
+        audioFormat: String,
+        writeThumbnail: Boolean,
+        isPlaylist: Boolean,
+    ): YoutubeDLRequest {
+        val fmt = audioFormat.lowercase().ifBlank { "flac" }
+        val req = YoutubeDLRequest(url)
+        req.addOption("--ignore-errors")
+        req.addOption("--no-warnings")
+        req.addOption("--no-mtime")
+        req.addOption("--concurrent-fragments", "4")
+        req.addOption("--retries", "4")
+        req.addOption("--fragment-retries", "4")
+
+        // Pick native stream container when matching (M4A avoids re-encoding completely!)
+        val selector = when (fmt) {
+            "m4a" -> "bestaudio[ext=m4a]/bestaudio/best"
+            else -> "bestaudio/best"
+        }
+        req.addOption("-f", selector)
+        req.addOption("-x")
+        req.addOption("--audio-format", fmt)
+
+        when (fmt) {
+            // Fast transparent VBR MP3 (~190-220 kbps, much faster than CBR 320k for YT Music)
+            "mp3" -> req.addOption("--audio-quality", "2")
+            // Fast FLAC compression level 1 (~3x faster on mobile ARM CPUs, near-identical size)
+            "flac" -> {
+                req.addOption("--audio-quality", "0")
+                req.addOption("--postprocessor-args", "ExtractAudio+ffmpeg_o:-compression_level 1 -threads 2")
+            }
+            else -> req.addOption("--audio-quality", "0")
+        }
+
+        req.addOption("--add-metadata")
+        // Write thumbnail ONLY once (without --convert-thumbnails jpg) because Android's
+        // BitmapFactory natively decodes WebP/JPG/PNG in EchoNanoSanitizer without spawning FFmpeg.
+        if (writeThumbnail) {
+            req.addOption("--write-thumbnail")
+        }
+        req.addOption("-o", outputTemplate)
+        if (isPlaylist) {
+            req.addOption("--yes-playlist")
+        } else {
+            req.addOption("--no-playlist")
+        }
+        return req
+    }
+
     fun download(
         candidate: SearchCandidate,
         destDir: File,
         audioFormat: String,
         processId: String,
+        parallelism: Int = 3,
         onProgress: (Float, String) -> Unit,
     ): List<File> {
         destDir.mkdirs()
+        cancelled.set(false)
+        activeProcesses.clear()
+
+        val workers = parallelism.coerceIn(1, 4)
+        if (candidate.trackUrls.size > 1 && workers > 1) {
+            return downloadTracksInParallel(candidate.trackUrls, destDir, audioFormat, processId, workers, onProgress)
+        }
+
         val resolvedUrl = if (isUrl(candidate.url)) normalizeUrl(candidate.url) else candidate.url
-        val fmt = audioFormat.lowercase().ifBlank { "flac" }
-        val req = YoutubeDLRequest(resolvedUrl)
-        req.addOption("--ignore-errors")
-        req.addOption("--no-warnings")
-        req.addOption("--retries", "5")
-        req.addOption("--fragment-retries", "5")
-        req.addOption("-f", "bestaudio/best")
-        req.addOption("-x")
-        req.addOption("--audio-format", fmt)
-        req.addOption("--audio-quality", "0")
-        req.addOption("--add-metadata")
-        // Write thumbnail as a sidecar JPG rather than --embed-thumbnail (which requires
-        // mutagen/metaflac for FLAC and fails inside youtubedl-android). EchoNanoSanitizer
-        // embeds resized baseline JPEG artwork cleanly into every FLAC/MP3 afterwards.
-        req.addOption("--write-thumbnail")
-        req.addOption("--convert-thumbnails", "jpg")
-        req.addOption("-o", "${destDir.absolutePath}/%(playlist_index|01)02d - %(title).120B.%(ext)s")
-        if (candidate.fileCount > 1 || isPlaylistUrl(resolvedUrl)) {
-            req.addOption("--yes-playlist")
-        } else if (isRadioMixWatchUrl(resolvedUrl)) {
-            req.addOption("--no-playlist")
+        val isPl = candidate.fileCount > 1 || isPlaylistUrl(resolvedUrl)
+        val req = buildAudioRequest(
+            url = resolvedUrl,
+            outputTemplate = "${destDir.absolutePath}/%(playlist_index|01)02d - %(title).120B.%(ext)s",
+            audioFormat = audioFormat,
+            writeThumbnail = true,
+            isPlaylist = isPl,
+        )
+
+        activeProcesses.add(processId)
+        try {
+            YoutubeDL.getInstance().execute(req, processId) { progress, _, line ->
+                val p = if (progress >= 0f) (progress / 100f).coerceIn(0f, 1f) else 0.3f
+                val msg = line?.trim()?.take(90)?.ifBlank { "Downloading..." } ?: "Downloading (${progress.toInt()}%)..."
+                onProgress(p, msg)
+            }
+        } finally {
+            activeProcesses.remove(processId)
         }
 
-        YoutubeDL.getInstance().execute(req, processId) { progress, _, line ->
-            val p = if (progress >= 0f) (progress / 100f).coerceIn(0f, 1f) else 0.3f
-            val msg = line?.trim()?.take(90)?.ifBlank { "Downloading..." } ?: "Downloading (${progress.toInt()}%)..."
-            onProgress(p, msg)
-        }
-
-        val audioFiles = destDir.walkTopDown()
-            .filter { it.isFile && it.extension.lowercase() in audioExts }
-            .sortedBy { it.name }
-            .toList()
-
+        val audioFiles = collectAudioFiles(destDir)
         if (audioFiles.isEmpty()) {
             throw RuntimeException("yt-dlp finished, but no audio files were downloaded.")
         }
         return audioFiles
     }
 
+    private fun downloadTracksInParallel(
+        tracks: List<Pair<Int, String>>,
+        destDir: File,
+        audioFormat: String,
+        baseProcessId: String,
+        workers: Int,
+        onProgress: (Float, String) -> Unit,
+    ): List<File> {
+        val total = tracks.size
+        val completed = AtomicInteger(0)
+        val failed = AtomicInteger(0)
+        val pool = Executors.newFixedThreadPool(workers)
+
+        onProgress(0.02f, "Downloading $total tracks ($workers parallel)...")
+
+        try {
+            val futures = tracks.map { (trackNum, trackUrl) ->
+                pool.submit(Callable {
+                    if (cancelled.get()) return@Callable
+                    val pid = "$baseProcessId-t$trackNum"
+                    val prefix = String.format("%02d", trackNum)
+                    val req = buildAudioRequest(
+                        url = trackUrl,
+                        outputTemplate = "${destDir.absolutePath}/$prefix - %(title).120B.%(ext)s",
+                        audioFormat = audioFormat,
+                        // Only download 1 thumbnail for the album — avoids redundant FFmpeg/IO on tracks 2..N
+                        writeThumbnail = (trackNum == 1),
+                        isPlaylist = false,
+                    )
+                    activeProcesses.add(pid)
+                    try {
+                        YoutubeDL.getInstance().execute(req, pid, null)
+                        val done = completed.incrementAndGet()
+                        onProgress(
+                            done.toFloat() / total.toFloat(),
+                            "Downloaded $done/$total tracks ($workers parallel)...",
+                        )
+                    } catch (e: Exception) {
+                        if (!cancelled.get()) {
+                            failed.incrementAndGet()
+                            val done = completed.incrementAndGet()
+                            onProgress(
+                                done.toFloat() / total.toFloat(),
+                                "Track $trackNum skipped ($done/$total done)...",
+                            )
+                        }
+                    } finally {
+                        activeProcesses.remove(pid)
+                    }
+                })
+            }
+            for (f in futures) {
+                if (cancelled.get()) break
+                runCatching { f.get() }
+            }
+        } finally {
+            pool.shutdownNow()
+        }
+
+        if (cancelled.get()) {
+            throw RuntimeException("Download cancelled.")
+        }
+
+        val audioFiles = collectAudioFiles(destDir)
+        if (audioFiles.isEmpty()) {
+            throw RuntimeException("yt-dlp finished, but no audio files were downloaded (${failed.get()} failed).")
+        }
+        return audioFiles
+    }
+
+    private fun collectAudioFiles(destDir: File): List<File> =
+        destDir.walkTopDown()
+            .filter { it.isFile && it.extension.lowercase() in audioExts }
+            .sortedBy { it.name }
+            .toList()
+
     fun cancel(processId: String) {
-        runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
+        cancelled.set(true)
+        val ids = activeProcesses.toList() + processId
+        for (id in ids) {
+            runCatching { YoutubeDL.getInstance().destroyProcessById(id) }
+        }
+        activeProcesses.clear()
     }
 }
